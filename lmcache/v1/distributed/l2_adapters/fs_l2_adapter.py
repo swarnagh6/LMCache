@@ -734,6 +734,18 @@ class FSL2Adapter(L2AdapterInterface):
             try:
                 dst_buf = objects[i].byte_array
                 expected = len(dst_buf)
+                if self._config.serde_config is not None:
+                    stored_size = (await aiofiles.os.stat(file_path)).st_size
+                    if not 0 < stored_size <= expected:
+                        logger.warning(
+                            "Serialized file %s has invalid size %d for capacity %d",
+                            file_path.name,
+                            stored_size,
+                            expected,
+                        )
+                        continue
+                    expected = stored_size
+                    dst_buf = memoryview(dst_buf).cast("B")[:expected]
                 num_read: Optional[int] = None
 
                 # O_DIRECT path (sync, via executor)
@@ -752,6 +764,8 @@ class FSL2Adapter(L2AdapterInterface):
                             num_read or 0,
                         )
                     else:
+                        if self._config.serde_config is not None:
+                            objects[i].set_used_size(num_read)
                         bitmap.set(i)
                         logger.debug(
                             "FSL2Adapter loaded key %s (%d bytes, O_DIRECT)",
@@ -762,7 +776,6 @@ class FSL2Adapter(L2AdapterInterface):
 
                 # Standard async path with optional
                 # read-ahead
-                expected = len(dst_buf)
                 async with aiofiles.open(file_path, "rb") as f:
                     if self._read_ahead_size is None:
                         num_read = await _async_readinto_full(f, dst_buf)
@@ -788,6 +801,8 @@ class FSL2Adapter(L2AdapterInterface):
                         )
                         continue
 
+                    if self._config.serde_config is not None:
+                        objects[i].set_used_size(num_read)
                     bitmap.set(i)
                     logger.debug(
                         "FSL2Adapter loaded key %s (%d bytes)",
