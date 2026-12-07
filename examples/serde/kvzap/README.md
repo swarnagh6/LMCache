@@ -1,0 +1,140 @@
+# KVZap heuristic serde: live reuse vs. recomputation
+
+`kvzap_heuristic` prunes each KV chunk on its way from L1 to L2. Per
+(layer, KV head) it keeps the most recent `window_size` tokens plus the
+lowest key-L2-norm historical tokens, up to `keep_ratio` of the chunk. On
+load the kept vectors are scattered back to their positions and the pruned
+ones are zero-filled.
+
+The serde reads layers, tokens and KV heads from each object's layout, so one
+config works for every model, TP rank and partial chunk. Only `head_dim` must
+match the model. It accepts both layouts the LMCache MP server builds for
+vLLM: split `[2, layers, tokens, kv_heads * head_dim]` and fused
+`[layers, tokens, kv_heads * 2 * head_dim]` (vLLM's unified KV cache, K and V
+side by side per head). MLA models are not supported.
+
+```
+vLLM worker (GPU) --LMCacheMPConnector (gRPC)--> lmcache server
+   L1 (CPU) --kvzap serialize (keep_ratio)--> L2 adapter (local or remote)
+   L2 --load--> kvzap deserialize (zero-fill) --> L1 --> vLLM
+```
+
+The serialized size is fixed for a given layout and padded to 4 KiB, so the
+serde can run on any L2 adapter (`fs` on a local or network mount, `s3`,
+`valkey`, `nixl_store`), and the `fs` adapter can use O_DIRECT.
+
+## Config
+
+```json
+{
+  "type": "fs",
+  "base_path": "/mnt/drives/nvme1n1/bm_offload_data",
+  "use_odirect": true,
+  "serde": {
+    "type": "kvzap_heuristic",
+    "keep_ratio": 0.5,
+    "window_size": 32,
+    "head_dim": 128,
+    "max_workers": 4
+  }
+}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `keep_ratio` | `0.5` | Fraction of each chunk's tokens kept per (layer, KV head). |
+| `window_size` | `32` | Most recent tokens of each chunk that are always kept (clamped to the budget). |
+| `head_dim` | `128` | Model head dimension (Qwen2.5-32B: 128). |
+| `max_workers` | `1` | Serde threads. Torch ops release the GIL, so more workers help on large chunks. |
+
+Layer and head counts are not config keys; the factory rejects them.
+
+## GPU server setup (2 x A100)
+
+| Requirement | Value |
+|---|---|
+| GPUs | 2 x A100-80GB for bf16 Qwen2.5-32B (TP=2, ~33 GB weights per GPU). On 2 x A100-40GB use `MODEL=Qwen/Qwen2.5-32B-Instruct-AWQ`; it has the same KV geometry. |
+| Driver | >= 580 for the default CUDA 13 wheels; older drivers need the CUDA 12 path below. |
+| CUDA toolkit | `nvcc` with the same major version as torch, for LMCache's CUDA kernels. |
+| Host RAM | `L1_SIZE_GB` (default 60) + ~16 GB. |
+| Disk | ~128 MiB per 1K prompt tokens at `keep_ratio` 0.5 (256 MiB unpruned); the default 8 x 8K run writes ~8 GiB. Files are never deleted. |
+
+```bash
+git clone <your fork> LMCache && cd LMCache && git checkout <this branch>
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install -r requirements/build.txt
+uv pip install vllm                      # pulls torch (CUDA 13 by default)
+python -c "import torch; print(torch.__version__, torch.version.cuda)"
+# CUDA 12 torch (driver < 580): also export LMCACHE_CUDA_MAJOR=12
+export CUDA_HOME=/usr/local/cuda TORCH_CUDA_ARCH_LIST=8.0   # A100 = sm_80
+uv pip install -e . --no-build-isolation
+python -c "from lmcache.v1.distributed.serde import get_registered_serde_types as g; print(g())"
+```
+
+The last command must list `kvzap_heuristic`. `run_kvzap_live.sh` runs a
+preflight (GPU memory, free RAM, writable L2 path, serde import) before
+starting anything.
+
+## Live run (Qwen2.5-32B)
+
+`run_kvzap_live.sh` starts `lmcache server` with the serde, starts
+`vllm serve` with `LMCacheMPConnector` (prefix caching off), and runs
+`kvzap_reuse_bench.py`. For each prompt the benchmark records three TTFTs:
+
+| Mode | What happens |
+|---|---|
+| `recompute` | First request: full prefill. KV is stored to L1 and pruned into L2. |
+| `l2_reuse` | After the store settles and `POST /cache/clear` drops L1: pruned KV is loaded from L2 and restored. |
+| `l1_reuse` | The same request again, served from L1. |
+
+```bash
+# 2 x A100-80GB, chunk files written to the local NVMe with O_DIRECT
+L2_PATH=/mnt/drives/nvme1n1/bm_offload_data KEEP_RATIO=0.5 \
+NUM_PROMPTS=8 PROMPT_TOKENS=8192 \
+./examples/serde/kvzap/run_kvzap_live.sh
+
+# Same run without pruning, for the raw L2 fetch baseline
+SERDE=none L2_PATH=/mnt/drives/nvme1n1/bm_offload_data \
+./examples/serde/kvzap/run_kvzap_live.sh
+```
+
+Without `L2_PATH`, each run writes to a fresh sub-directory of `L2_ROOT`
+(default `/mnt/drives/nvme1n1/bm_offload_data`). `USE_ODIRECT=true` (the
+default) bypasses the page cache, so `l2_reuse` reads come from the NVMe
+rather than RAM; the serde pads every chunk to a 4 KiB multiple for this.
+Set `USE_ODIRECT=false` on filesystems that refuse O_DIRECT.
+
+Each run writes `~/kvzap_runs/<run_id>/` (override with `OUT_DIR`) with `results.jsonl` (one row per
+request: `ttft_s`, `latency_s`, `prompt_tokens`, `hit_tokens`, `text`), a
+summary line, the adapter JSON, LMCache Prometheus metrics, and both server
+logs. The summary reports mean, median and max TTFT per mode, the L2 speedup
+over recomputation, L2 bytes written per prompt token, and the fraction of
+`l2_reuse` outputs identical to the recompute output (greedy decoding).
+
+`hit_tokens` comes from vLLM's `vllm:external_prefix_cache_hits_total`
+counter. A valid run has `l2_reuse_hit_fraction` close to 1 (only the
+trailing partial chunk is recomputed) and `recompute_rows_with_hits` of 0.
+The benchmark stops if L1 still holds objects after the clear.
+
+Qwen2.5-32B KV is 256 KiB per token (64 layers, 8 KV heads, head_dim 128,
+bf16). At TP=2 each rank stores its own 4 heads, so one 256-token chunk is
+two 32 MiB objects unpruned, or two ~16.1 MiB files at `keep_ratio` 0.5. An
+8K prompt writes about 1 GiB to L2.
+
+### Caveats
+
+- Pruned slots are zero-filled, not masked: a zero key still gets softmax
+  weight. Output quality under this serde is a lower bound on what a
+  masked-attention implementation of KVZap would give.
+- Prompts are random word sequences with a unique prefix per prompt and a
+  per-run seed, so chunk files left by earlier runs never produce hits.
+
+## Without vLLM
+
+```bash
+python -m examples.serde.kvzap.test_l2_enablement l2_adapter_kvzap_heuristic.json
+pytest -q tests/v1/distributed/serde/test_kvzap_heuristic.py
+```
+
+The first command round-trips one synthetic chunk through the configured fs
+adapter and checks the file size and the restored values.

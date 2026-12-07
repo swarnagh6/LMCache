@@ -1,14 +1,12 @@
 {
   "type": "fs",
   "base_path": "/mnt/drives/nvme1n1/bm_offload_data",
-  "use_odirect": false,
+  "use_odirect": true,
   "serde": {
     "type": "kvzap_heuristic",
-    "keep_ratio": 0.5, 
+    "keep_ratio": 0.5,
     "window_size": 32,
-    "num_layers": 32,
-    "num_heads": 8,
     "head_dim": 128,
-    "dtype": "bfloat16"
+    "max_workers": 4
   }
 }

@@ -25,6 +25,10 @@ from lmcache.v1.distributed.serde.key_provider import (
     HkdfKeyProvider,
     KeyProvider,
 )
+from lmcache.v1.distributed.serde.kvzap_heuristic_serde import (
+    HeuristicKVZapDeserializer,
+    HeuristicKVZapSerializer,
+)
 from lmcache.v1.distributed.serde.multi import (
     LayoutDescGroup,
     MemoryObjGroup,
@@ -51,6 +55,8 @@ __all__ = [
     "Deserializer",
     "Fp8QuantizationDeserializer",
     "Fp8QuantizationSerializer",
+    "HeuristicKVZapDeserializer",
+    "HeuristicKVZapSerializer",
     "HkdfKeyProvider",
     "KeyProvider",
     "LayoutDescGroup",
