@@ -70,6 +70,14 @@ serde factory.
      - ``key_provider`` (default ``hkdf``), ``master_key_path`` (required
        for ``hkdf``), ``aes_bits`` (``128`` default, or ``256``),
        ``max_workers`` (thread pool size, default 1)
+   * - ``kvzap_heuristic``
+     - Keep a fraction of each chunk's tokens per (layer, KV head): the
+       recent window plus the lowest key-L2-norm tokens. Pruned tokens are
+       zero-filled on load. Lossy; the serialized size is exact, so any
+       L2 adapter works. See :file:`examples/serde/kvzap/`.
+     - ``keep_ratio`` (default 0.5), ``window_size`` (default 32),
+       ``head_dim`` (default 128), ``max_workers`` (thread pool size,
+       default 1)
 
 .. warning::
 

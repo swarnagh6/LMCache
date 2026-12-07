@@ -35,6 +35,8 @@ lmcache/v1/distributed/serde/
   factory.py          # register_serde_factory / create_serde_processor
   fp8.py              # Fp8QuantizationSerializer / Deserializer
   aesgcm.py           # AES-GCM encryption serde (see aesgcm.md)
+  kvzap_heuristic_serde.py  # Key-norm token pruning (see
+                      # examples/serde/kvzap/README.md)
   key_provider.py     # KeyProvider / HkdfKeyProvider for aesgcm
   multi.py            # MultiSerializer / MultiDeserializer (tuple-shaped
                       # extension; see "Multi-output extension" below)
