@@ -13,6 +13,9 @@ server builds for vLLM non-MLA attention::
     split : [2, num_layers, num_tokens, num_kv_heads * head_dim]
     fused : [num_layers, num_tokens, num_kv_heads * 2 * head_dim]
 
+The fused layout may also have a leading singleton plane dimension:
+``[1, num_layers, num_tokens, num_kv_heads * 2 * head_dim]``.
+
 The fused layout comes from vLLM's unified KV cache, where each head stores
 ``[K (head_dim) | V (head_dim)]`` in one content dimension. MLA caches are
 not supported: a single-plane MLA buffer is indistinguishable from a fused
@@ -165,6 +168,8 @@ def _chunk_geometry(
         ValueError: If the layout is not a single split or fused K/V buffer
             whose hidden size is a multiple of the per-head K/V width, or the
             chunk is too long for uint16 indices.
+
+    Fused buffers may have an explicit leading singleton plane dimension.
     """
     if len(layout_desc.shapes) != 1:
         raise ValueError(
@@ -172,6 +177,8 @@ def _chunk_geometry(
             f"{len(layout_desc.shapes)} kernel groups"
         )
     shape = tuple(int(d) for d in layout_desc.shapes[0])
+    if len(shape) == 4 and shape[0] == 1:
+        shape = shape[1:]
     if len(shape) == 4 and shape[0] == 2:
         fused = False
         _, num_layers, num_tokens, hidden = shape
@@ -183,7 +190,8 @@ def _chunk_geometry(
     else:
         raise ValueError(
             "kvzap_heuristic expects [2, L, T, H * head_dim] or "
-            f"[L, T, H * 2 * head_dim], got {shape}"
+            "[L, T, H * 2 * head_dim] (optionally with a leading singleton "
+            f"plane dimension), got {shape}"
         )
     if hidden % head_width != 0:
         raise ValueError(
@@ -377,7 +385,8 @@ class HeuristicKVZapDeserializer(Deserializer):
 
         Args:
             src: Byte buffer written by ``HeuristicKVZapSerializer``.
-            dst: KV object whose layout matches the header.
+            dst: KV object whose layout matches the header. Fused layouts
+                may have a leading singleton plane dimension.
             key: Object key, ignored.
 
         Raises:
@@ -413,8 +422,11 @@ class HeuristicKVZapDeserializer(Deserializer):
             fused=bool(fused),
         )
         dst_tensor = _require_tensor(dst, "dst")
+        dst_shape = tuple(dst_tensor.shape)
+        if geo.fused and len(dst_shape) == 4 and dst_shape[0] == 1:
+            dst_shape = dst_shape[1:]
         if (
-            tuple(dst_tensor.shape) != geo.kv_shape
+            dst_shape != geo.kv_shape
             or dst_tensor.element_size() != elem_size
         ):
             raise ValueError(
