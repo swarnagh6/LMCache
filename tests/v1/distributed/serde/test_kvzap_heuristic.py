@@ -108,6 +108,29 @@ def _kept_mask(restored: torch.Tensor, num_heads: int) -> torch.Tensor:
     return _as_split(restored, num_heads).ne(0).any(dim=-1)
 
 
+def _check_mean_fill(
+    original: torch.Tensor, restored: torch.Tensor, num_heads: int, num_kept: int
+) -> None:
+    """Assert the mean-fill contract on a restored chunk.
+
+    Kept vectors are bit-exact, K and V keep the same tokens, every
+    (layer, head) keeps ``num_kept`` tokens, and each pruned slot holds the
+    mean of that (layer, head)'s pruned original vectors.
+    """
+    orig = _as_split(original, num_heads)
+    rest = _as_split(restored, num_heads)
+    kept = rest.eq(orig).all(dim=-1)
+    assert torch.equal(kept[0], kept[1])
+    assert torch.all(kept[0].sum(dim=1) == num_kept)
+    pruned = (~kept).unsqueeze(-1)
+    pruned_mean = (orig.float() * pruned).sum(dim=2) / pruned.sum(dim=2)
+    expected = torch.where(
+        kept.unsqueeze(-1), orig.float(), pruned_mean.unsqueeze(2).expand_as(orig)
+    )
+    tolerance = 1e-5 if original.dtype == torch.float32 else 1e-2
+    assert torch.allclose(rest.float(), expected, rtol=tolerance, atol=tolerance)
+
+
 @pytest.mark.parametrize(
     ("fused", "leading_singleton"),
     [(False, False), (True, False), (True, True)],
@@ -145,6 +168,51 @@ def test_round_trip_keeps_budget_window_and_values(
     assert torch.count_nonzero(restored5[~mask]) == 0
     raw = kv.numel() * kv.element_size()
     assert written < raw * (keep_ratio + 0.05)
+
+
+@pytest.mark.parametrize(
+    ("fused", "leading_singleton"),
+    [(False, False), (True, False), (True, True)],
+    ids=["split", "fused", "fused-singleton"],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("num_tokens", [256, 100])
+def test_mean_fill_restores_pruned_tokens_as_their_mean(
+    dtype: torch.dtype, num_tokens: int, fused: bool, leading_singleton: bool
+) -> None:
+    """Mean fill keeps kept tokens exact and fills pruned slots with their mean.
+
+    It stores one mean K and V per (layer, head) on top of the zero-fill
+    payload, and stays a whole number of 4 KiB blocks.
+    """
+    num_layers, num_heads, window, keep_ratio = 3, 4, 32, 0.25
+    kv = _random_kv(num_layers, num_tokens, num_heads, dtype, fused)
+    if leading_singleton:
+        kv = kv.unsqueeze(0)
+    layout = MemoryLayoutDesc(shapes=[kv.shape], dtypes=[kv.dtype])
+    zero_fill = HeuristicKVZapSerializer(keep_ratio, window, _HEAD_DIM)
+    mean_fill = HeuristicKVZapSerializer(keep_ratio, window, _HEAD_DIM, fill="mean")
+
+    estimate, written, restored = _round_trip(mean_fill, kv)
+
+    assert written == estimate
+    assert estimate % 4096 == 0
+    means_bytes = 2 * num_layers * num_heads * _HEAD_DIM * kv.element_size()
+    assert (
+        zero_fill.geometry(layout).payload_end + means_bytes
+        == mean_fill.geometry(layout).payload_end
+    )
+    _check_mean_fill(kv, restored, num_heads, int(num_tokens * keep_ratio))
+
+
+def test_mean_fill_is_lossless_when_nothing_is_pruned() -> None:
+    """With every token kept there is nothing to fill: the chunk is exact."""
+    kv = _random_kv(2, 256, 2, torch.bfloat16, fused=True)
+    serializer = HeuristicKVZapSerializer(1.0, 32, _HEAD_DIM, fill="mean")
+
+    _, _, restored = _round_trip(serializer, kv)
+
+    assert torch.equal(restored, kv)
 
 
 @pytest.mark.parametrize("fused", [False, True], ids=["split", "fused"])
@@ -219,7 +287,13 @@ def test_rejects_unsupported_layout(shape: torch.Size) -> None:
 
 @pytest.mark.parametrize(
     "kwargs",
-    [{"num_heads": 8}, {"keep_ratio": 0.0}, {"keep_ratio": 1.5}, {"head_dim": 0}],
+    [
+        {"num_heads": 8},
+        {"keep_ratio": 0.0},
+        {"keep_ratio": 1.5},
+        {"head_dim": 0},
+        {"fill": "median"},
+    ],
 )
 def test_factory_rejects_invalid_config(kwargs: dict[str, object]) -> None:
     """Stale geometry keys and out-of-range values fail at server start-up."""
@@ -236,17 +310,23 @@ def _wait(predicate: Callable[[], bool], what: str, timeout: float = 15.0) -> No
 
 
 @pytest.mark.parametrize(
-    ("fused", "leading_singleton"),
-    [(False, False), (True, False), (True, True)],
-    ids=["split", "fused", "fused-singleton"],
+    ("fused", "leading_singleton", "fill"),
+    [
+        (False, False, "zero"),
+        (True, False, "zero"),
+        (True, True, "zero"),
+        (True, True, "mean"),
+    ],
+    ids=["split", "fused", "fused-singleton", "fused-singleton-mean"],
 )
 def test_fs_l2_round_trip_through_storage_manager(
-    tmp_path: Path, fused: bool, leading_singleton: bool
+    tmp_path: Path, fused: bool, leading_singleton: bool, fill: str
 ) -> None:
     """L1 write -> prune -> disk -> clear L1 -> prefetch -> restore.
 
     The on-disk file must be exactly the serializer's estimate, and the
-    restored chunk must equal the original on every kept token.
+    restored chunk must equal the original on every kept token, with pruned
+    tokens zero-filled or mean-filled as configured.
     """
     num_layers, num_tokens, num_heads = 4, 256, 2
     keep_ratio, window = 0.5, 32
@@ -260,6 +340,7 @@ def test_fs_l2_round_trip_through_storage_manager(
         "keep_ratio": keep_ratio,
         "window_size": window,
         "head_dim": _HEAD_DIM,
+        "fill": fill,
     }
     fs_cfg.serde_config = SerdeConfig(type="kvzap_heuristic", kwargs=serde_kwargs)
     manager = StorageManager(
@@ -283,7 +364,7 @@ def test_fs_l2_round_trip_through_storage_manager(
     layout = MemoryLayoutDesc(shapes=[original.shape], dtypes=[original.dtype])
     key = ObjectKey(chunk_hash=uuid.uuid4().bytes, model_name="kvzap", kv_rank=0)
     expected_size = HeuristicKVZapSerializer(
-        keep_ratio, window, _HEAD_DIM
+        keep_ratio, window, _HEAD_DIM, fill=fill
     ).estimate_serialized_size(layout)
     try:
         reserved = manager.reserve_write([key], layout)
@@ -317,13 +398,17 @@ def test_fs_l2_round_trip_through_storage_manager(
             restored_tensor = objects[0].tensor
             assert restored_tensor is not None
             restored = restored_tensor.view(original.dtype).view(original.shape)
-            kept = _kept_mask(restored, num_heads)
-            assert torch.all(kept[0].sum(dim=1) == int(num_tokens * keep_ratio))
-            mask = kept.unsqueeze(-1).expand(-1, -1, -1, -1, _HEAD_DIM)
-            assert torch.equal(
-                _as_split(restored, num_heads)[mask],
-                _as_split(original, num_heads)[mask],
-            )
+            num_kept = int(num_tokens * keep_ratio)
+            if fill == "mean":
+                _check_mean_fill(original, restored, num_heads, num_kept)
+            else:
+                kept = _kept_mask(restored, num_heads)
+                assert torch.all(kept[0].sum(dim=1) == num_kept)
+                mask = kept.unsqueeze(-1).expand(-1, -1, -1, -1, _HEAD_DIM)
+                assert torch.equal(
+                    _as_split(restored, num_heads)[mask],
+                    _as_split(original, num_heads)[mask],
+                )
         manager.finish_read_prefetched([key], l1_owners=result.l1_owners)
     finally:
         manager.close()
