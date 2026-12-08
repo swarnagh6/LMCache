@@ -82,6 +82,8 @@ def _random_kv(
 
 def _as_split(kv: torch.Tensor, num_heads: int) -> torch.Tensor:
     """View any supported layout as ``[2, L, T, H, D]`` (K first)."""
+    if kv.dim() == 4 and kv.shape[0] == 1:
+        kv = kv.squeeze(0)
     if kv.dim() == 3:
         layers, tokens, _ = kv.shape
         return kv.view(layers, tokens, num_heads, 2, _HEAD_DIM).permute(3, 0, 1, 2, 4)
@@ -106,16 +108,22 @@ def _kept_mask(restored: torch.Tensor, num_heads: int) -> torch.Tensor:
     return _as_split(restored, num_heads).ne(0).any(dim=-1)
 
 
-@pytest.mark.parametrize("fused", [False, True], ids=["split", "fused"])
+@pytest.mark.parametrize(
+    ("fused", "leading_singleton"),
+    [(False, False), (True, False), (True, True)],
+    ids=["split", "fused", "fused-singleton"],
+)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("num_tokens", [256, 100])
 def test_round_trip_keeps_budget_window_and_values(
-    dtype: torch.dtype, num_tokens: int, fused: bool
+    dtype: torch.dtype, num_tokens: int, fused: bool, leading_singleton: bool
 ) -> None:
     """Kept vectors are bit-exact, pruned ones are zero, sizes are exact."""
     num_layers, num_heads, window = 3, 4, 32
     keep_ratio = 0.25
     kv = _random_kv(num_layers, num_tokens, num_heads, dtype, fused)
+    if leading_singleton:
+        kv = kv.unsqueeze(0)
     serializer = HeuristicKVZapSerializer(keep_ratio, window, _HEAD_DIM)
 
     estimate, written, restored = _round_trip(serializer, kv)
@@ -227,8 +235,14 @@ def _wait(predicate: Callable[[], bool], what: str, timeout: float = 15.0) -> No
         time.sleep(0.05)
 
 
-@pytest.mark.parametrize("fused", [False, True], ids=["split", "fused"])
-def test_fs_l2_round_trip_through_storage_manager(tmp_path: Path, fused: bool) -> None:
+@pytest.mark.parametrize(
+    ("fused", "leading_singleton"),
+    [(False, False), (True, False), (True, True)],
+    ids=["split", "fused", "fused-singleton"],
+)
+def test_fs_l2_round_trip_through_storage_manager(
+    tmp_path: Path, fused: bool, leading_singleton: bool
+) -> None:
     """L1 write -> prune -> disk -> clear L1 -> prefetch -> restore.
 
     The on-disk file must be exactly the serializer's estimate, and the
@@ -264,6 +278,8 @@ def test_fs_l2_round_trip_through_storage_manager(tmp_path: Path, fused: bool) -
         )
     )
     original = _random_kv(num_layers, num_tokens, num_heads, torch.bfloat16, fused)
+    if leading_singleton:
+        original = original.unsqueeze(0)
     layout = MemoryLayoutDesc(shapes=[original.shape], dtypes=[original.dtype])
     key = ObjectKey(chunk_hash=uuid.uuid4().bytes, model_name="kvzap", kv_rank=0)
     expected_size = HeuristicKVZapSerializer(
