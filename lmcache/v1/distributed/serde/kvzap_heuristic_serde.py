@@ -425,10 +425,7 @@ class HeuristicKVZapDeserializer(Deserializer):
         dst_shape = tuple(dst_tensor.shape)
         if geo.fused and len(dst_shape) == 4 and dst_shape[0] == 1:
             dst_shape = dst_shape[1:]
-        if (
-            dst_shape != geo.kv_shape
-            or dst_tensor.element_size() != elem_size
-        ):
+        if dst_shape != geo.kv_shape or dst_tensor.element_size() != elem_size:
             raise ValueError(
                 f"kvzap_heuristic: payload {geo.kv_shape} x {elem_size}B does "
                 f"not match dst {tuple(dst_tensor.shape)} x "

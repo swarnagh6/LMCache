@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Measure KV reuse from L2 against recomputation on a live vLLM + LMCache stack.
 
+Prompts are either synthetic random-word documents of ``--prompt-tokens``
+tokens, or real passages and questions from ``--prompt-file`` (``musique``,
+``hotpotqa``, or a local QA file). With real questions every answer is
+scored against the gold answers, so the summary shows how much accuracy the
+pruned L2 cache loses compared with recomputation.
+
 For each of ``--num-prompts`` unique prompts the script runs:
 
 1. ``recompute``: first request. Nothing is cached, so vLLM prefills the
@@ -22,15 +28,20 @@ zero hits is a recomputation, not a reuse.
 
 Results are written as one JSON line per request plus a summary.
 
-Example::
+Examples::
 
     python examples/serde/kvzap/kvzap_reuse_bench.py \\
         --model Qwen/Qwen2.5-32B-Instruct --prompt-tokens 8192 \\
         --num-prompts 8 --l2-path /mnt/drives/nvme1n1/bm_offload_data \\
         --output /tmp/kvzap_results.jsonl
+
+    python examples/serde/kvzap/kvzap_reuse_bench.py \\
+        --model Qwen/Qwen2.5-32B-Instruct --prompt-file musique \\
+        --num-prompts 50 --max-tokens 128 --output /tmp/kvzap_qa.jsonl
 """
 
 # Standard
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 import argparse
@@ -41,6 +52,20 @@ import statistics
 import time
 import urllib.parse
 import urllib.request
+import uuid
+
+# First Party
+from lmcache.cli.commands.bench.engine_bench.quality.dataset import (
+    HUB_DATASET_NAMES,
+    load_samples,
+    resolve_dataset_path,
+)
+from lmcache.cli.commands.bench.engine_bench.quality.prompts import ANSWER_TAG_PROMPT
+from lmcache.cli.commands.bench.engine_bench.quality.scoring import (
+    answer_match,
+    best_f1,
+    extract_final_answer,
+)
 
 _WORDS = (
     "river engine signal harvest copper lantern orbit meadow cipher granite "
@@ -53,6 +78,24 @@ _HIT_METRICS = (
     "vllm:external_prefix_cache_hits_total",
     "vllm:external_prefix_cache_hits",
 )
+_MODES = ("recompute", "l2_reuse", "l1_reuse")
+
+
+@dataclass
+class BenchPrompt:
+    """One request sent in every mode.
+
+    Attributes:
+        prompt_id: Position in this run.
+        text: The user message.
+        answers: Gold answers for scoring; empty for synthetic prompts.
+        sample_id: Dataset identifier, or empty for synthetic prompts.
+    """
+
+    prompt_id: int
+    text: str
+    answers: list[str] = field(default_factory=list)
+    sample_id: str = ""
 
 
 def _http_json(method: str, url: str, body: Optional[dict[str, Any]] = None) -> Any:
@@ -147,6 +190,49 @@ def _make_prompt(rng: random.Random, num_words: int, tag: str) -> str:
     return f"Document {tag}. {body}\n\nSummarize the document above in three sentences."
 
 
+def _synthetic_prompts(
+    args: argparse.Namespace, rng: random.Random
+) -> list[BenchPrompt]:
+    """Build random-word prompts of about ``args.prompt_tokens`` tokens each."""
+    probe = _make_prompt(rng, 1000, "probe")
+    tokens_per_word = _count_tokens(args.vllm_url, args.model, probe) / 1000
+    num_words = int(args.prompt_tokens / tokens_per_word)
+    return [
+        BenchPrompt(i, _make_prompt(rng, num_words, f"{args.run_tag}-{i}"))
+        for i in range(args.num_prompts)
+    ]
+
+
+def _dataset_prompts(args: argparse.Namespace, rng: random.Random) -> list[BenchPrompt]:
+    """Build QA prompts from ``args.num_prompts`` samples of ``args.prompt_file``.
+
+    Samples are drawn with ``args.seed``, so runs with the same seed ask the
+    same questions. Each prompt starts with a line naming this run's random
+    tag and the request, which makes its first KV chunk, and so every chunk
+    hash, unique to this run: chunk files left in L2 by an earlier run never
+    match, even one with the same seed.
+
+    Raises:
+        ValueError: If the file has fewer usable samples than requested.
+    """
+    samples = load_samples(resolve_dataset_path(args.prompt_file))
+    if len(samples) < args.num_prompts:
+        raise ValueError(
+            f"{args.prompt_file} has {len(samples)} usable samples, "
+            f"--num-prompts is {args.num_prompts}"
+        )
+    prompts = []
+    for i, sample in enumerate(rng.sample(samples, args.num_prompts)):
+        text = (
+            f"Request {args.run_tag}-{i}.\n"
+            + ANSWER_TAG_PROMPT.system
+            + "\n\n".join(sample.documents)
+            + ANSWER_TAG_PROMPT.question_template.format(question=sample.question)
+        )
+        prompts.append(BenchPrompt(i, text, sample.answers, sample.sample_id))
+    return prompts
+
+
 def _count_tokens(vllm_url: str, model: str, prompt: str) -> int:
     """Return the prompt's token count from vLLM's ``/tokenize`` endpoint."""
     return int(
@@ -159,7 +245,11 @@ def _count_tokens(vllm_url: str, model: str, prompt: str) -> int:
 def _stream_completion(
     vllm_url: str, model: str, prompt: str, max_tokens: int
 ) -> dict[str, Any]:
-    """Send a streaming completion; return TTFT, latency, text and usage."""
+    """Send a streaming chat completion; return TTFT, latency, text and usage.
+
+    The chat endpoint applies the model's chat template, so instruction-tuned
+    models answer the question instead of continuing the text.
+    """
     parsed = urllib.parse.urlparse(vllm_url)
     if parsed.hostname is None:
         raise ValueError(f"--vllm-url has no host: {vllm_url}")
@@ -167,7 +257,7 @@ def _stream_completion(
     body = json.dumps(
         {
             "model": model,
-            "prompt": prompt,
+            "messages": [{"role": "user", "content": prompt}],
             "max_tokens": max_tokens,
             "temperature": 0,
             "stream": True,
@@ -175,7 +265,9 @@ def _stream_completion(
         }
     )
     start = time.perf_counter()
-    conn.request("POST", "/v1/completions", body, {"Content-Type": "application/json"})
+    conn.request(
+        "POST", "/v1/chat/completions", body, {"Content-Type": "application/json"}
+    )
     resp = conn.getresponse()
     if resp.status != 200:
         raise RuntimeError(f"vLLM returned {resp.status}: {resp.read()[:500]!r}")
@@ -193,10 +285,11 @@ def _stream_completion(
         if event.get("usage"):
             usage = event["usage"]
         for choice in event.get("choices", []):
-            if choice.get("text"):
+            content = choice.get("delta", {}).get("content")
+            if content:
                 if ttft is None:
                     ttft = time.perf_counter() - start
-                text.append(choice["text"])
+                text.append(content)
     latency = time.perf_counter() - start
     conn.close()
     return {
@@ -215,11 +308,17 @@ def _dir_bytes(path: Optional[Path]) -> Optional[int]:
 
 
 def _run_request(
-    args: argparse.Namespace, prompt_id: int, mode: str, prompt: str
+    args: argparse.Namespace, prompt: BenchPrompt, mode: str
 ) -> dict[str, Any]:
-    """Run one measured request and return its result row."""
+    """Run one measured request and return its result row.
+
+    Rows for QA prompts also carry the extracted answer, its best token F1
+    and whether it matches a gold answer. A response cut off by
+    ``--max-tokens`` before ``</answer>`` scores as no answer.
+    """
+    prompt_id = prompt.prompt_id
     hits_before = _external_hit_tokens(args.vllm_url)
-    result = _stream_completion(args.vllm_url, args.model, prompt, args.max_tokens)
+    result = _stream_completion(args.vllm_url, args.model, prompt.text, args.max_tokens)
     hits_after = _external_hit_tokens(args.vllm_url)
     hit_tokens = (
         None
@@ -227,6 +326,15 @@ def _run_request(
         else int(hits_after - hits_before)
     )
     row = {"prompt_id": prompt_id, "mode": mode, "hit_tokens": hit_tokens, **result}
+    if prompt.answers:
+        answer = extract_final_answer(result["text"])
+        row.update(
+            sample_id=prompt.sample_id,
+            answer=answer,
+            gold_answers=prompt.answers,
+            f1=best_f1(answer, prompt.answers),
+            match=answer_match(answer, prompt.answers),
+        )
     ttft = "none" if result["ttft_s"] is None else f"{result['ttft_s']:.3f}s"
     print(
         f"[prompt {prompt_id}] {mode:<9} ttft={ttft} "
@@ -239,8 +347,9 @@ def _run_request(
 def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate per-mode TTFT and the reuse validity checks."""
     summary: dict[str, Any] = {}
-    for mode in ("recompute", "l2_reuse", "l1_reuse"):
-        ttfts = [r["ttft_s"] for r in rows if r["mode"] == mode and r["ttft_s"]]
+    for mode in _MODES:
+        mode_rows = [r for r in rows if r["mode"] == mode]
+        ttfts = [r["ttft_s"] for r in mode_rows if r["ttft_s"]]
         if ttfts:
             summary[mode] = {
                 "n": len(ttfts),
@@ -248,6 +357,17 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 "ttft_median_s": statistics.median(ttfts),
                 "ttft_max_s": max(ttfts),
             }
+        scored = [r for r in mode_rows if "f1" in r]
+        if scored and mode in summary:
+            summary[mode]["answer_accuracy"] = statistics.mean(
+                float(r["match"]) for r in scored
+            )
+            summary[mode]["answer_f1_mean"] = statistics.mean(r["f1"] for r in scored)
+            # Untagged or cut-off responses score as no answer; a low rate
+            # means the model or --max-tokens, not the cache, set accuracy.
+            summary[mode]["answer_tag_rate"] = statistics.mean(
+                float(bool(r["answer"])) for r in scored
+            )
     if "recompute" in summary and "l2_reuse" in summary:
         summary["l2_speedup_vs_recompute"] = (
             summary["recompute"]["ttft_mean_s"] / summary["l2_reuse"]["ttft_mean_s"]
@@ -285,9 +405,33 @@ def main() -> None:
     parser.add_argument("--vllm-url", default="http://localhost:8000")
     parser.add_argument("--lmcache-url", default="http://localhost:8080")
     parser.add_argument("--num-prompts", type=int, default=8)
-    parser.add_argument("--prompt-tokens", type=int, default=8192)
-    parser.add_argument("--max-tokens", type=int, default=32)
-    parser.add_argument("--seed", type=int, default=0)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--prompt-tokens",
+        type=int,
+        default=8192,
+        help="length of synthetic random-word prompts (default source)",
+    )
+    source.add_argument(
+        "--prompt-file",
+        help=(
+            "real passages and questions instead of synthetic prompts: "
+            f"{' or '.join(HUB_DATASET_NAMES)} (downloaded from the Hugging "
+            "Face Hub), or a local .json/.jsonl/.parquet QA file"
+        ),
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=32,
+        help="use ~128 with --prompt-file so answers are not cut off",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="selects the prompts; the same seed repeats the same questions",
+    )
     parser.add_argument(
         "--l2-path", type=Path, help="fs adapter base_path, to report stored bytes"
     )
@@ -303,28 +447,34 @@ def main() -> None:
     args = parser.parse_args()
     args.vllm_url = args.vllm_url.rstrip("/")
     args.lmcache_url = args.lmcache_url.rstrip("/")
+    # Unique per run, unlike --seed, so reruns never hit earlier L2 files.
+    args.run_tag = uuid.uuid4().hex[:8]
 
     rng = random.Random(args.seed)
-    probe = _make_prompt(rng, 1000, "probe")
-    tokens_per_word = _count_tokens(args.vllm_url, args.model, probe) / 1000
-    num_words = int(args.prompt_tokens / tokens_per_word)
+    prompts = (
+        _dataset_prompts(args, rng)
+        if args.prompt_file
+        else _synthetic_prompts(args, rng)
+    )
 
     for i in range(args.warmup):
         _stream_completion(
-            args.vllm_url, args.model, _make_prompt(rng, 64, f"warmup-{i}"), 4
+            args.vllm_url,
+            args.model,
+            _make_prompt(rng, 64, f"warmup-{args.run_tag}-{i}"),
+            4,
         )
     _wait_store_idle(args.lmcache_url, args.store_timeout)
 
     rows: list[dict[str, Any]] = []
     l2_bytes_start = _dir_bytes(args.l2_path)
-    for prompt_id in range(args.num_prompts):
-        prompt = _make_prompt(rng, num_words, f"{args.seed}-{prompt_id}")
-        rows.append(_run_request(args, prompt_id, "recompute", prompt))
+    for prompt in prompts:
+        rows.append(_run_request(args, prompt, "recompute"))
         _wait_store_idle(args.lmcache_url, args.store_timeout)
         _clear_l1(args.lmcache_url)
-        rows.append(_run_request(args, prompt_id, "l2_reuse", prompt))
+        rows.append(_run_request(args, prompt, "l2_reuse"))
         if not args.skip_l1:
-            rows.append(_run_request(args, prompt_id, "l1_reuse", prompt))
+            rows.append(_run_request(args, prompt, "l1_reuse"))
 
     summary = _summarize(rows)
     l2_bytes_end = _dir_bytes(args.l2_path)
