@@ -4,7 +4,8 @@
 (layer, KV head) it keeps the most recent `window_size` tokens plus the
 lowest key-L2-norm historical tokens, up to `keep_ratio` of the chunk. On
 load the kept vectors are scattered back to their positions and the pruned
-ones are zero-filled.
+slots are filled with zeros, or with the mean K/V of the pruned tokens
+(`"fill": "mean"`).
 
 The serde reads layers, tokens and KV heads from each object's layout, so one
 config works for every model, TP rank and partial chunk. Only `head_dim` must
@@ -37,6 +38,7 @@ serde can run on any L2 adapter (`fs` on a local or network mount, `s3`,
     "keep_ratio": 0.5,
     "window_size": 32,
     "head_dim": 128,
+    "fill": "zero",
     "max_workers": 4
   }
 }
@@ -47,6 +49,7 @@ serde can run on any L2 adapter (`fs` on a local or network mount, `s3`,
 | `keep_ratio` | `0.5` | Fraction of each chunk's tokens kept per (layer, KV head). |
 | `window_size` | `32` | Most recent tokens of each chunk that are always kept (clamped to the budget). |
 | `head_dim` | `128` | Model head dimension (Qwen2.5-32B: 128). |
+| `fill` | `zero` | Pruned-slot fill on load: `zero`, or `mean` (mean K/V of the pruned tokens per (layer, KV head), ~0.4% more bytes at keep 0.5). |
 | `max_workers` | `1` | Serde threads. Torch ops release the GIL, so more workers help on large chunks. |
 
 Layer and head counts are not config keys; the factory rejects them.
@@ -171,11 +174,36 @@ bf16). At TP=2 each rank stores its own 4 heads, so one 256-token chunk is
 two 32 MiB objects unpruned, or two ~16.1 MiB files at `keep_ratio` 0.5. An
 8K prompt writes about 1 GiB to L2.
 
+### Zero fill vs. mean fill
+
+Neither fill removes pruned tokens from attention; only masking in the
+attention kernel does that.
+
+- **Zero fill:** a zero key still scores 0, so each pruned slot takes
+  softmax weight while contributing a zero value. Every head's output
+  shrinks, and the error compounds across layers. Accuracy under zero fill
+  is a pessimistic bound for KVZap.
+- **Mean fill:** each pruned slot holds the mean K and V of that
+  (layer, KV head)'s pruned tokens, so together they act as copies of an
+  average pruned token. This keeps the output's scale, but because
+  `exp(mean) <= mean(exp)` it under-weights pruned tokens that matched the
+  query strongly. Keys are stored after RoPE, so their mean also blurs
+  position. It is closer to eviction than zero fill, not equal to it.
+
+Compare the two on the same questions:
+
+```bash
+for f in zero mean; do
+  PROMPT_FILE=musique NUM_PROMPTS=50 KEEP_RATIO=0.5 FILL=$f \
+  L2_PATH=/mnt/drives/nvme1n1/bm_offload_data ./examples/serde/kvzap/run_kvzap_live.sh
+done
+```
+
 ### Caveats
 
-- Pruned slots are zero-filled, not masked: a zero key still gets softmax
-  weight. Output quality under this serde is a lower bound on what a
-  masked-attention implementation of KVZap would give.
+- Pruned slots are filled, not masked (see above). Output quality under
+  this serde is an approximation of a masked-attention implementation of
+  KVZap.
 - `SEED` picks the prompts, so runs with the same `SEED` ask the same
   questions. Every prompt also starts with a random per-run tag, so chunk
   files left in a shared `L2_PATH` by earlier runs never produce hits.
