@@ -37,7 +37,8 @@ CHUNK_SIZE="${CHUNK_SIZE:-256}"
 
 # L2 location. By default each run gets a fresh sub-directory of L2_ROOT;
 # set L2_PATH to write the chunk files into one directory directly. Prompts
-# carry a per-run seed, so files left by earlier runs never produce hits.
+# carry a random per-run tag, so files left by earlier runs never produce
+# hits; SEED only selects which prompts are asked.
 L2_ROOT="${L2_ROOT:-/mnt/drives/nvme1n1/bm_offload_data}"
 # O_DIRECT bypasses the page cache, so L2 reuse is read from the device
 # rather than from RAM. Set to false for filesystems that refuse O_DIRECT.
@@ -49,13 +50,23 @@ HEAD_DIM="${HEAD_DIM:-128}"
 SERDE_WORKERS="${SERDE_WORKERS:-4}"
 
 NUM_PROMPTS="${NUM_PROMPTS:-8}"
+# Synthetic random-word prompts of PROMPT_TOKENS tokens, unless PROMPT_FILE
+# names real QA data: musique, hotpotqa, or a local .json/.jsonl/.parquet.
 PROMPT_TOKENS="${PROMPT_TOKENS:-8192}"
-MAX_TOKENS="${MAX_TOKENS:-32}"
+PROMPT_FILE="${PROMPT_FILE:-}"
+if [ -n "$PROMPT_FILE" ]; then
+    PROMPT_ARGS=(--prompt-file "$PROMPT_FILE")
+    # Room for the model to reason before its <answer> tag.
+    MAX_TOKENS="${MAX_TOKENS:-128}"
+else
+    PROMPT_ARGS=(--prompt-tokens "$PROMPT_TOKENS")
+    MAX_TOKENS="${MAX_TOKENS:-32}"
+fi
 
 RUN_ID="$(date +%Y%m%d_%H%M%S)_${SERDE}_k${KEEP_RATIO}"
 OUT_DIR="${OUT_DIR:-${HOME}/kvzap_runs/${RUN_ID}}"
 L2_PATH="${L2_PATH:-${L2_ROOT}/${RUN_ID}}"
-SEED="${SEED:-$(date +%s)}"
+SEED="${SEED:-0}"
 mkdir -p "$OUT_DIR"
 
 preflight() {
@@ -194,13 +205,13 @@ wait_for_url "http://localhost:${VLLM_PORT}/v1/models" 1800 "$VLLM_PID" || {
     tail -50 "$OUT_DIR/vllm.log"; exit 1;
 }
 
-echo "=== Benchmark: ${NUM_PROMPTS} prompts x ${PROMPT_TOKENS} tokens ==="
+echo "=== Benchmark: ${NUM_PROMPTS} prompts (${PROMPT_ARGS[*]}) ==="
 python "${SCRIPT_DIR}/kvzap_reuse_bench.py" \
     --model "$MODEL" \
     --vllm-url "http://localhost:${VLLM_PORT}" \
     --lmcache-url "http://localhost:${LMCACHE_HTTP_PORT}" \
     --num-prompts "$NUM_PROMPTS" \
-    --prompt-tokens "$PROMPT_TOKENS" \
+    "${PROMPT_ARGS[@]}" \
     --max-tokens "$MAX_TOKENS" \
     --seed "$SEED" \
     --l2-path "$L2_PATH" \

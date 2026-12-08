@@ -11,7 +11,9 @@ config works for every model, TP rank and partial chunk. Only `head_dim` must
 match the model. It accepts both layouts the LMCache MP server builds for
 vLLM: split `[2, layers, tokens, kv_heads * head_dim]` and fused
 `[layers, tokens, kv_heads * 2 * head_dim]` (vLLM's unified KV cache, K and V
-side by side per head). MLA models are not supported.
+side by side per head). On GPU, LMCache's transfer path adds a leading
+dimension of size 1 to the fused layout, `[1, layers, tokens, ...]`; that is
+handled too. MLA models are not supported.
 
 ```
 vLLM worker (GPU) --LMCacheMPConnector (gRPC)--> lmcache server
@@ -98,6 +100,54 @@ SERDE=none L2_PATH=/mnt/drives/nvme1n1/bm_offload_data \
 ./examples/serde/kvzap/run_kvzap_live.sh
 ```
 
+### Real documents and questions
+
+`PROMPT_FILE` replaces the synthetic prompts with real passages and
+questions, and scores every answer (exact match and token F1 against the
+gold answers), so the summary shows the accuracy cost of pruning next to the
+TTFT gain:
+
+```bash
+PROMPT_FILE=musique NUM_PROMPTS=50 SEED=1 KEEP_RATIO=0.5 \
+L2_PATH=/mnt/drives/nvme1n1/bm_offload_data \
+./examples/serde/kvzap/run_kvzap_live.sh
+```
+
+| `PROMPT_FILE` | Content | Prompt length (Qwen2.5 tokens) |
+|---|---|---|
+| `musique` | MuSiQue dev, 20 passages per 2-4 hop question | 1.1K-4.7K, median 2.6K |
+| `hotpotqa` | HotpotQA distractor dev, 10 passages per question; needs `uv pip install pyarrow` | shorter |
+| a file path | Local `.json`, `.jsonl` or `.parquet` with passages (`paragraphs`, `ctxs`, `contexts` or `context`), `question` and `answers` | - |
+
+Named datasets download from the Hugging Face Hub on first use and are
+cached. The prompt asks for the answer inside `<answer>` tags; `MAX_TOKENS`
+defaults to 128 in this mode so the model can reason first.
+
+Per mode, the summary adds `answer_accuracy`, `answer_f1_mean` and
+`answer_tag_rate`. A low tag rate in the `recompute` row means the model
+ignored the format or ran out of tokens, not that the cache hurt it. Each
+row in `results.jsonl` holds the extracted `answer` and the `gold_answers`.
+
+To measure the accuracy-versus-size trade-off, run the same questions
+(same `SEED`) at several keep ratios and once without pruning:
+
+```bash
+for k in 0.5 0.75 0.9 1.0; do
+  PROMPT_FILE=musique NUM_PROMPTS=50 SEED=1 KEEP_RATIO=$k \
+  L2_PATH=/mnt/drives/nvme1n1/bm_offload_data ./examples/serde/kvzap/run_kvzap_live.sh
+done
+SERDE=none PROMPT_FILE=musique NUM_PROMPTS=50 SEED=1 \
+L2_PATH=/mnt/drives/nvme1n1/bm_offload_data ./examples/serde/kvzap/run_kvzap_live.sh
+```
+
+`KEEP_RATIO=1.0` stores every token, so its `l2_reuse` accuracy should
+match the `SERDE=none` baseline. Neither has to match `recompute` output
+token for token: prefilling only the tail on top of loaded KV is not
+bit-identical to one full prefill, and the difference can flip a greedy
+token. Compare `answer_accuracy` over many questions, not single outputs.
+Every run also starts its prompts with a different random tag, so compare
+outputs within a run, not across runs.
+
 Without `L2_PATH`, each run writes to a fresh sub-directory of `L2_ROOT`
 (default `/mnt/drives/nvme1n1/bm_offload_data`). `USE_ODIRECT=true` (the
 default) bypasses the page cache, so `l2_reuse` reads come from the NVMe
@@ -126,8 +176,9 @@ two 32 MiB objects unpruned, or two ~16.1 MiB files at `keep_ratio` 0.5. An
 - Pruned slots are zero-filled, not masked: a zero key still gets softmax
   weight. Output quality under this serde is a lower bound on what a
   masked-attention implementation of KVZap would give.
-- Prompts are random word sequences with a unique prefix per prompt and a
-  per-run seed, so chunk files left by earlier runs never produce hits.
+- `SEED` picks the prompts, so runs with the same `SEED` ask the same
+  questions. Every prompt also starts with a random per-run tag, so chunk
+  files left in a shared `L2_PATH` by earlier runs never produce hits.
 
 ## Without vLLM
 
