@@ -5,7 +5,12 @@ On store, each KV chunk keeps a fixed number of tokens per (layer, KV head):
 the most recent ``window_size`` tokens plus the historical tokens with the
 lowest key L2 norm (lower key norm correlates with higher attention mass).
 On load, the kept K/V vectors are scattered back to their original token
-positions and every pruned slot is zero-filled.
+positions and every pruned slot is filled according to ``fill``:
+
+- ``"zero"`` (default): pruned slots are zero.
+- ``"mean"``: pruned slots hold the mean K and mean V of that
+  (layer, KV head)'s pruned tokens in the chunk, stored alongside the kept
+  vectors (``2 * head_dim`` extra values per (layer, KV head)).
 
 The serde operates on the two multiprocess L1 object layouts the LMCache
 server builds for vLLM non-MLA attention::
@@ -29,19 +34,27 @@ The kept-token count depends only on the layout and config, so
 layout has the same size, which keeps the serde usable on L2 adapters that
 require the loaded size to equal the stored size (s3, valkey, nixl, ...).
 
-Zero-filled slots are not masked out of attention: the restored chunk is an
-approximation of a pruned cache, suitable for measuring fetch cost and the
-quality impact of dropping the pruned tokens' contribution.
+Filled slots are not masked out of attention, so neither fill reproduces
+real eviction. A zero key still scores 0, so zero-filled slots take softmax
+weight while contributing nothing, which shrinks every head's output. A
+mean-filled slot acts as a copy of the pruned tokens' average, which keeps
+the output's scale but under-weights pruned tokens that matched the query
+strongly. Mean fill approximates eviction more closely; only masking in the
+attention kernel is exact.
 
 Serialized format (little endian)::
 
     header   : magic "KVZP", version u16, elem_size u16, fused u16,
-               reserved u16, num_layers u32, num_kv_heads u32,
+               fill u16 (0 zero, 1 mean), num_layers u32, num_kv_heads u32,
                num_tokens u32, head_dim u32, num_kept u32 (32 bytes)
     indices  : uint16[num_layers, num_kv_heads, num_kept], ascending
     padding  : to a 16-byte boundary
-    payload  : dtype[2, num_layers, num_kv_heads, num_kept, head_dim]
+    kept     : dtype[2, num_layers, num_kv_heads, num_kept, head_dim]
+    means    : dtype[2, num_layers, num_kv_heads, head_dim], mean fill only
     padding  : zeros up to a multiple of 4096 bytes (O_DIRECT block size)
+
+The fill field was a zero reserved field before mean fill existed, so files
+written earlier load as zero fill.
 """
 
 # Standard
@@ -66,6 +79,8 @@ _PAYLOAD_ALIGN = 16
 # The serialized size is padded to a whole disk block so the fs adapter can
 # use O_DIRECT, which requires block-multiple transfer lengths.
 _SIZE_ALIGN = 4096
+# Header codes of the fill modes, in config-name order.
+FILL_MODES = ("zero", "mean")
 # Indices are stored as uint16, which bounds the chunk length.
 _MAX_TOKENS = 1 << 16
 
@@ -83,6 +98,7 @@ class KVZapChunkGeometry:
         elem_size: Bytes per KV element.
         fused: Whether K and V share one plane (``[L, T, H * 2 * D]``)
             instead of two (``[2, L, T, H * D]``).
+        mean_fill: Whether pruned slots are filled with stored means.
     """
 
     num_layers: int
@@ -92,6 +108,7 @@ class KVZapChunkGeometry:
     num_kept: int
     elem_size: int
     fused: bool
+    mean_fill: bool
 
     @property
     def kv_shape(self) -> tuple[int, ...]:
@@ -117,7 +134,7 @@ class KVZapChunkGeometry:
 
     @property
     def payload_bytes(self) -> int:
-        """Size in bytes of the packed K/V payload."""
+        """Size in bytes of the packed kept K/V vectors."""
         return (
             2
             * self.num_layers
@@ -128,9 +145,21 @@ class KVZapChunkGeometry:
         )
 
     @property
-    def payload_end(self) -> int:
-        """Byte offset just past the packed K/V payload."""
+    def means_offset(self) -> int:
+        """Byte offset of the pruned-token means, just past the kept vectors."""
         return self.payload_offset + self.payload_bytes
+
+    @property
+    def means_bytes(self) -> int:
+        """Size in bytes of the mean K/V per (layer, KV head); 0 for zero fill."""
+        if not self.mean_fill:
+            return 0
+        return 2 * self.num_layers * self.num_kv_heads * self.head_dim * self.elem_size
+
+    @property
+    def payload_end(self) -> int:
+        """Byte offset just past all data, before the 4 KiB padding."""
+        return self.means_offset + self.means_bytes
 
     @property
     def serialized_size(self) -> int:
@@ -161,6 +190,7 @@ def _chunk_geometry(
     head_dim: int,
     keep_ratio: float,
     window_size: int,
+    mean_fill: bool,
 ) -> KVZapChunkGeometry:
     """Derive the chunk geometry from a multiprocess L1 layout.
 
@@ -209,6 +239,7 @@ def _chunk_geometry(
         num_kept=num_kept_tokens(num_tokens, keep_ratio, window_size),
         elem_size=torch.empty((), dtype=dtype).element_size(),
         fused=fused,
+        mean_fill=mean_fill,
     )
 
 
@@ -243,13 +274,20 @@ class HeuristicKVZapSerializer(Serializer):
             When the budget is smaller, only the most recent ``budget``
             tokens are kept.
         head_dim: Per-head hidden dimension of the model.
+        fill: How the deserializer fills pruned slots: ``"zero"`` or
+            ``"mean"`` (the mean K/V of the pruned tokens, stored per
+            (layer, KV head)).
 
     Raises:
         ValueError: If an argument is out of range.
     """
 
     def __init__(
-        self, keep_ratio: float = 0.5, window_size: int = 32, head_dim: int = 128
+        self,
+        keep_ratio: float = 0.5,
+        window_size: int = 32,
+        head_dim: int = 128,
+        fill: str = "zero",
     ) -> None:
         if not 0.0 < keep_ratio <= 1.0:
             raise ValueError(f"keep_ratio must be in (0, 1], got {keep_ratio}")
@@ -257,9 +295,12 @@ class HeuristicKVZapSerializer(Serializer):
             raise ValueError(f"window_size must be >= 0, got {window_size}")
         if head_dim <= 0:
             raise ValueError(f"head_dim must be positive, got {head_dim}")
+        if fill not in FILL_MODES:
+            raise ValueError(f"fill must be one of {FILL_MODES}, got {fill!r}")
         self._keep_ratio = keep_ratio
         self._window_size = window_size
         self._head_dim = head_dim
+        self._fill = fill
 
     def geometry(self, layout_desc: MemoryLayoutDesc) -> KVZapChunkGeometry:
         """Return the chunk geometry this serializer uses for a layout.
@@ -274,7 +315,11 @@ class HeuristicKVZapSerializer(Serializer):
             ValueError: If the layout is unsupported.
         """
         return _chunk_geometry(
-            layout_desc, self._head_dim, self._keep_ratio, self._window_size
+            layout_desc,
+            self._head_dim,
+            self._keep_ratio,
+            self._window_size,
+            mean_fill=self._fill == "mean",
         )
 
     def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
@@ -323,7 +368,7 @@ class HeuristicKVZapSerializer(Serializer):
             VERSION,
             geo.elem_size,
             int(geo.fused),
-            0,
+            FILL_MODES.index(self._fill),
             geo.num_layers,
             geo.num_kv_heads,
             geo.num_tokens,
@@ -336,11 +381,40 @@ class HeuristicKVZapSerializer(Serializer):
             keep_idx.to(torch.int32).to(torch.uint16).reshape(-1).view(torch.uint8)
         )
         out[idx_end : geo.payload_offset].zero_()
-        out[geo.payload_offset : geo.payload_end].copy_(
+        out[geo.payload_offset : geo.means_offset].copy_(
             packed.reshape(-1).view(torch.uint8)
         )
+        if geo.mean_fill:
+            means = self._pruned_means(kv, packed, geo)
+            out[geo.means_offset : geo.payload_end].copy_(
+                means.reshape(-1).view(torch.uint8)
+            )
         out[geo.payload_end : geo.serialized_size].zero_()
         return geo.serialized_size
+
+    def _pruned_means(
+        self, kv: torch.Tensor, packed: torch.Tensor, geo: KVZapChunkGeometry
+    ) -> torch.Tensor:
+        """Mean K and V of the pruned tokens per (layer, KV head).
+
+        Args:
+            kv: The chunk as ``[2, L, H, T, D]``.
+            packed: Its kept vectors as ``[2, L, H, num_kept, D]``.
+            geo: The chunk geometry.
+
+        Returns:
+            ``[2, L, H, D]`` in the KV dtype; zeros when nothing is pruned.
+        """
+        num_pruned = geo.num_tokens - geo.num_kept
+        if num_pruned == 0:
+            return torch.zeros(
+                (2, geo.num_layers, geo.num_kv_heads, geo.head_dim), dtype=kv.dtype
+            )
+        # Sum everything and subtract the kept tokens, accumulating in
+        # float32, instead of materializing a float32 copy of the chunk.
+        total = kv.sum(dim=3, dtype=torch.float32)
+        kept = packed.sum(dim=3, dtype=torch.float32)
+        return ((total - kept) / num_pruned).to(kv.dtype)
 
     def _keep_indices(self, keys: torch.Tensor, num_kept: int) -> torch.Tensor:
         """Select kept token indices per (layer, KV head).
@@ -378,7 +452,11 @@ class HeuristicKVZapSerializer(Serializer):
 
 
 class HeuristicKVZapDeserializer(Deserializer):
-    """Scatter pruned K/V vectors back into a dense, zero-filled chunk."""
+    """Scatter kept K/V vectors back into a dense chunk, filling pruned slots.
+
+    The fill mode is read from each payload's header, so one deserializer
+    restores zero-filled and mean-filled chunks alike.
+    """
 
     def deserialize(self, src: MemoryObj, dst: MemoryObj, key: ObjectKey) -> None:
         """Restore ``dst`` from the serialized chunk in ``src`` (key unused).
@@ -401,7 +479,7 @@ class HeuristicKVZapDeserializer(Deserializer):
             version,
             elem_size,
             fused,
-            _,
+            fill_code,
             num_layers,
             num_kv_heads,
             num_tokens,
@@ -412,6 +490,8 @@ class HeuristicKVZapDeserializer(Deserializer):
             raise ValueError(
                 f"kvzap_heuristic: bad header magic={magic!r} version={version}"
             )
+        if fill_code >= len(FILL_MODES):
+            raise ValueError(f"kvzap_heuristic: unknown fill code {fill_code}")
         geo = KVZapChunkGeometry(
             num_layers=num_layers,
             num_kv_heads=num_kv_heads,
@@ -420,6 +500,7 @@ class HeuristicKVZapDeserializer(Deserializer):
             num_kept=num_kept,
             elem_size=elem_size,
             fused=bool(fused),
+            mean_fill=fill_code == FILL_MODES.index("mean"),
         )
         dst_tensor = _require_tensor(dst, "dst")
         dst_shape = tuple(dst_tensor.shape)
@@ -446,16 +527,23 @@ class HeuristicKVZapDeserializer(Deserializer):
         if keep_idx.numel() and keep_idx.max() >= num_tokens:
             raise ValueError("kvzap_heuristic: kept index out of range")
         packed = (
-            data[geo.payload_offset : geo.payload_end]
+            data[geo.payload_offset : geo.means_offset]
             .view(dst_tensor.dtype)
             .view(2, num_layers, num_kv_heads, num_kept, head_dim)
         )
-        # Scatter into a contiguous [2, L, H, T, D] buffer, then copy into
-        # the destination's token-major layout in one strided pass.
-        restored = torch.zeros(
-            (2, num_layers, num_kv_heads, num_tokens, head_dim),
-            dtype=dst_tensor.dtype,
-        )
+        # Fill a contiguous [2, L, H, T, D] buffer, scatter the kept vectors
+        # into it, then copy into the destination's token-major layout in one
+        # strided pass.
+        restored_shape = (2, num_layers, num_kv_heads, num_tokens, head_dim)
+        if geo.mean_fill:
+            means = (
+                data[geo.means_offset : geo.payload_end]
+                .view(dst_tensor.dtype)
+                .view(2, num_layers, num_kv_heads, 1, head_dim)
+            )
+            restored = means.expand(restored_shape).contiguous()
+        else:
+            restored = torch.zeros(restored_shape, dtype=dst_tensor.dtype)
         scatter_idx = keep_idx.unsqueeze(-1).expand(2, -1, -1, -1, head_dim)
         restored.scatter_(3, scatter_idx, packed)
         _kv_view(dst_tensor, geo).copy_(restored)
@@ -465,12 +553,13 @@ def _create_kvzap_heuristic_serde(kwargs: dict[str, object]) -> SerdeProcessor:
     """Build the serde from its ``"serde"`` JSON sub-dict.
 
     Recognized keys: ``keep_ratio`` (default 0.5), ``window_size`` (default
-    32), ``head_dim`` (default 128) and ``max_workers`` (default 1).
+    32), ``head_dim`` (default 128), ``fill`` (``"zero"`` default, or
+    ``"mean"``) and ``max_workers`` (default 1).
 
     Raises:
         ValueError: If a key is unknown or a value is out of range.
     """
-    known = {"keep_ratio", "window_size", "head_dim", "max_workers"}
+    known = {"keep_ratio", "window_size", "head_dim", "fill", "max_workers"}
     unknown = set(kwargs) - known
     if unknown:
         raise ValueError(
@@ -482,6 +571,7 @@ def _create_kvzap_heuristic_serde(kwargs: dict[str, object]) -> SerdeProcessor:
         keep_ratio=float(kwargs.get("keep_ratio", 0.5)),  # type: ignore[arg-type]
         window_size=int(kwargs.get("window_size", 32)),  # type: ignore[call-overload]
         head_dim=int(kwargs.get("head_dim", 128)),  # type: ignore[call-overload]
+        fill=str(kwargs.get("fill", "zero")),
     )
     return AsyncSerdeProcessor(
         serializer,

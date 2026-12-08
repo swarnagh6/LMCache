@@ -73,11 +73,12 @@ serde factory.
    * - ``kvzap_heuristic``
      - Keep a fraction of each chunk's tokens per (layer, KV head): the
        recent window plus the lowest key-L2-norm tokens. Pruned tokens are
-       zero-filled on load. Lossy; the serialized size is exact, so any
-       L2 adapter works. See :file:`examples/serde/kvzap/`.
+       filled on load with zeros or with their mean K/V. Lossy; the
+       serialized size is exact, so any L2 adapter works. See
+       :file:`examples/serde/kvzap/`.
      - ``keep_ratio`` (default 0.5), ``window_size`` (default 32),
-       ``head_dim`` (default 128), ``max_workers`` (thread pool size,
-       default 1)
+       ``head_dim`` (default 128), ``fill`` (``zero`` default, or
+       ``mean``), ``max_workers`` (thread pool size, default 1)
 
 .. warning::
 

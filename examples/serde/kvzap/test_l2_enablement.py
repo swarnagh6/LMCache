@@ -5,7 +5,8 @@ Run with: python -m examples.serde.kvzap.test_l2_enablement [CONFIG_JSON]
 Defaults to l2_adapter_kvzap_heuristic.json at the repository root. Writes one
 synthetic chunk in the multiprocess L1 layout ``[2, L, T, H * head_dim]``,
 waits for it to reach ``base_path``, clears L1, prefetches it back and checks
-that kept tokens are exact and pruned tokens are zero. Leaves one file at
+that kept tokens are exact and pruned tokens are zero, or the mean of the
+pruned tokens with ``"fill": "mean"``. Leaves one file at
 ``base_path``. No model, server or GPU is required.
 """
 
@@ -78,6 +79,7 @@ def check_l2_fs_with_kvzap(config_path: Path) -> None:
         keep_ratio=float(serde_spec.get("keep_ratio", 0.5)),
         window_size=int(serde_spec.get("window_size", 32)),
         head_dim=head_dim,
+        fill=str(serde_spec.get("fill", "zero")),
     )
 
     shape = torch.Size([2, NUM_LAYERS, NUM_TOKENS, NUM_KV_HEADS * head_dim])
@@ -146,12 +148,25 @@ def check_l2_fs_with_kvzap(config_path: Path) -> None:
             restored = restored_tensor.view(original.dtype).view(
                 2, NUM_LAYERS, NUM_TOKENS, NUM_KV_HEADS, head_dim
             )
-            kept = restored.ne(0).any(dim=-1)
-            assert torch.all(kept[0].sum(dim=1) == geometry.num_kept)
-            mask = kept.unsqueeze(-1).expand_as(restored)
             source = original.view_as(restored)
-            assert torch.equal(restored[mask], source[mask]), "Kept values changed"
-            assert torch.count_nonzero(restored[~mask]) == 0
+            # Random vectors never equal their fill, so exact equality
+            # identifies the kept tokens under either fill.
+            kept = restored.eq(source).all(dim=-1)
+            assert torch.all(kept[0].sum(dim=1) == geometry.num_kept), (
+                "Kept values changed or wrong token count"
+            )
+            pruned = (~kept).unsqueeze(-1)
+            if geometry.mean_fill:
+                pruned_mean = (source.float() * pruned).sum(dim=2) / pruned.sum(dim=2)
+                expected = pruned_mean.unsqueeze(2).expand_as(source)
+                assert torch.allclose(
+                    restored.float()[pruned.expand_as(source)],
+                    expected[pruned.expand_as(source)],
+                    rtol=1e-2,
+                    atol=1e-2,
+                ), "Pruned slots are not the pruned-token mean"
+            else:
+                assert torch.count_nonzero(restored[pruned.expand_as(source)]) == 0
         manager.finish_read_prefetched([key], l1_owners=result.l1_owners)
         print("PASS: JSON config -> kvzap serialize -> disk -> deserialize -> L1")
     finally:

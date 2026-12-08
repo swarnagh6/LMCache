@@ -47,6 +47,8 @@ SERDE="${SERDE:-kvzap_heuristic}"
 KEEP_RATIO="${KEEP_RATIO:-0.5}"
 WINDOW_SIZE="${WINDOW_SIZE:-32}"
 HEAD_DIM="${HEAD_DIM:-128}"
+# Pruned-slot fill on load: zero, or mean (the pruned tokens' mean K/V).
+FILL="${FILL:-zero}"
 SERDE_WORKERS="${SERDE_WORKERS:-4}"
 
 NUM_PROMPTS="${NUM_PROMPTS:-8}"
@@ -63,7 +65,7 @@ else
     MAX_TOKENS="${MAX_TOKENS:-32}"
 fi
 
-RUN_ID="$(date +%Y%m%d_%H%M%S)_${SERDE}_k${KEEP_RATIO}"
+RUN_ID="$(date +%Y%m%d_%H%M%S)_${SERDE}_k${KEEP_RATIO}_${FILL}"
 OUT_DIR="${OUT_DIR:-${HOME}/kvzap_runs/${RUN_ID}}"
 L2_PATH="${L2_PATH:-${L2_ROOT}/${RUN_ID}}"
 SEED="${SEED:-0}"
@@ -127,6 +129,7 @@ else
     "keep_ratio": ${KEEP_RATIO},
     "window_size": ${WINDOW_SIZE},
     "head_dim": ${HEAD_DIM},
+    "fill": "${FILL}",
     "max_workers": ${SERDE_WORKERS}
   }
 }
