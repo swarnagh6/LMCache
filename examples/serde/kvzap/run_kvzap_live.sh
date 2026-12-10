@@ -165,7 +165,11 @@ wait_for_url() {
 }
 
 echo "=== LMCache server: L1 ${L1_SIZE_GB} GB, L2 ${L2_PATH}, serde ${SERDE} ==="
-CUDA_VISIBLE_DEVICES="$GPU_DEVICES" lmcache server \
+LMCACHE_CMD=(lmcache)
+if [ "${DUMP_LMCACHE_STACKS:-0}" = 1 ]; then
+    LMCACHE_CMD=(python -c 'import faulthandler, signal, sys; faulthandler.register(signal.SIGUSR1, all_threads=True); from lmcache.cli.main import main; sys.exit(main())')
+fi
+CUDA_VISIBLE_DEVICES="$GPU_DEVICES" "${LMCACHE_CMD[@]}" server \
     --l1-size-gb "$L1_SIZE_GB" \
     --chunk-size "$CHUNK_SIZE" \
     --eviction-policy LRU \
@@ -218,7 +222,15 @@ python "${SCRIPT_DIR}/kvzap_reuse_bench.py" \
     --max-tokens "$MAX_TOKENS" \
     --seed "$SEED" \
     --l2-path "$L2_PATH" \
-    --output "$OUT_DIR/results.jsonl"
+    --output "$OUT_DIR/results.jsonl" || {
+    benchmark_status=$?
+    if [ "${DUMP_LMCACHE_STACKS:-0}" = 1 ]; then
+        if kill -USR1 "$LMCACHE_PID" 2>/dev/null; then
+            echo "Requested LMCache thread dump: $OUT_DIR/lmcache.log"
+        fi
+    fi
+    exit "$benchmark_status"
+}
 
 curl -s "http://localhost:${LMCACHE_HTTP_PORT}/metrics" > "$OUT_DIR/lmcache_metrics.txt" || true
 echo "Results and logs: $OUT_DIR"
