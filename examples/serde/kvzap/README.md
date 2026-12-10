@@ -161,8 +161,17 @@ Each run writes `~/kvzap_runs/<run_id>/` (override with `OUT_DIR`) with `results
 request: `ttft_s`, `latency_s`, `prompt_tokens`, `hit_tokens`, `text`), a
 summary line, the adapter JSON, LMCache Prometheus metrics, and both server
 logs. The summary reports mean, median and max TTFT per mode, the L2 speedup
-over recomputation, L2 bytes written per prompt token, and the fraction of
-`l2_reuse` outputs identical to the recompute output (greedy decoding).
+over recomputation and L2 bytes written per prompt token.
+
+For `l2_reuse` and `l1_reuse`, the summary also scores agreement with the
+recompute response of the same prompt, which used uncompressed KV:
+`f1_vs_recompute` (token F1) and `em_vs_recompute` (exact match after
+normalization), from LMCache's bench scorers. They need no gold answers, so
+they work with synthetic prompts too, and they separate what compression
+changes from what the model gets wrong anyway. Full responses are compared
+(greedy decoding), so a reworded but correct answer still lowers F1. Compare
+the KVZap run's `l2_reuse` agreement with the `SERDE=none` run's: the
+baseline is the floor set by reuse-vs-recompute rounding alone.
 
 `hit_tokens` comes from vLLM's `vllm:external_prefix_cache_hits_total`
 counter. A valid run has `l2_reuse_hit_fraction` close to 1 (only the

@@ -65,6 +65,8 @@ from lmcache.cli.commands.bench.engine_bench.quality.scoring import (
     answer_match,
     best_f1,
     extract_final_answer,
+    normalize_answer,
+    token_f1,
 )
 
 _WORDS = (
@@ -344,6 +346,27 @@ def _run_request(
     return row
 
 
+def _add_recompute_agreement(rows: list[dict[str, Any]]) -> None:
+    """Score each reuse row's response against its prompt's recompute response.
+
+    Adds ``f1_vs_recompute`` (token F1) and ``em_vs_recompute`` (exact match
+    after :func:`normalize_answer`) to every ``l2_reuse`` and ``l1_reuse``
+    row. Recompute uses uncompressed KV, so these measure how much reuse,
+    and with a serde its compression, changes the answer, without gold
+    answers. Full responses are compared, not extracted ``<answer>`` text:
+    two untagged responses would both extract as empty and match perfectly.
+    """
+    recompute = {r["prompt_id"]: r["text"] for r in rows if r["mode"] == "recompute"}
+    for row in rows:
+        if row["mode"] == "recompute":
+            continue
+        reference = recompute[row["prompt_id"]]
+        row["f1_vs_recompute"] = token_f1(row["text"], reference)
+        row["em_vs_recompute"] = float(
+            normalize_answer(row["text"]) == normalize_answer(reference)
+        )
+
+
 def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate per-mode TTFT and the reuse validity checks."""
     summary: dict[str, Any] = {}
@@ -389,12 +412,15 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     summary["recompute_rows_with_hits"] = sum(
         1 for r in rows if r["mode"] == "recompute" and r["hit_tokens"]
     )
-    cold = {r["prompt_id"]: r["text"] for r in rows if r["mode"] == "recompute"}
-    warm = [r for r in rows if r["mode"] == "l2_reuse"]
-    if warm:
-        summary["l2_output_matches_recompute"] = sum(
-            r["text"] == cold[r["prompt_id"]] for r in warm
-        ) / len(warm)
+    for mode in ("l2_reuse", "l1_reuse"):
+        agreement = [r for r in rows if r["mode"] == mode and "f1_vs_recompute" in r]
+        if agreement and mode in summary:
+            summary[mode]["f1_vs_recompute"] = statistics.mean(
+                r["f1_vs_recompute"] for r in agreement
+            )
+            summary[mode]["em_vs_recompute"] = statistics.mean(
+                r["em_vs_recompute"] for r in agreement
+            )
     return summary
 
 
@@ -476,6 +502,7 @@ def main() -> None:
         if not args.skip_l1:
             rows.append(_run_request(args, prompt, "l1_reuse"))
 
+    _add_recompute_agreement(rows)
     summary = _summarize(rows)
     l2_bytes_end = _dir_bytes(args.l2_path)
     if l2_bytes_start is not None and l2_bytes_end is not None:
