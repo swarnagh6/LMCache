@@ -45,6 +45,7 @@ L2_ROOT="${L2_ROOT:-/mnt/drives/nvme1n1/bm_offload_data}"
 USE_ODIRECT="${USE_ODIRECT:-true}"
 SERDE="${SERDE:-kvzap_heuristic}"
 KEEP_RATIO="${KEEP_RATIO:-0.5}"
+PROTECTED_PREFIX_LAYERS="${PROTECTED_PREFIX_LAYERS:-0}"
 WINDOW_SIZE="${WINDOW_SIZE:-32}"
 HEAD_DIM="${HEAD_DIM:-128}"
 # Pruned-slot fill on load: zero, or mean (the pruned tokens' mean K/V).
@@ -65,7 +66,7 @@ else
     MAX_TOKENS="${MAX_TOKENS:-32}"
 fi
 
-RUN_ID="$(date +%Y%m%d_%H%M%S)_${SERDE}_k${KEEP_RATIO}_${FILL}"
+RUN_ID="$(date +%Y%m%d_%H%M%S)_${SERDE}_k${KEEP_RATIO}_${FILL}_p${PROTECTED_PREFIX_LAYERS}"
 OUT_DIR="${OUT_DIR:-${HOME}/kvzap_runs/${RUN_ID}}"
 L2_PATH="${L2_PATH:-${L2_ROOT}/${RUN_ID}}"
 SEED="${SEED:-0}"
@@ -130,6 +131,7 @@ else
     "window_size": ${WINDOW_SIZE},
     "head_dim": ${HEAD_DIM},
     "fill": "${FILL}",
+    "protected_prefix_layers": ${PROTECTED_PREFIX_LAYERS},
     "max_workers": ${SERDE_WORKERS}
   }
 }
