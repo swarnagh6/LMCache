@@ -215,6 +215,76 @@ def test_mean_fill_is_lossless_when_nothing_is_pruned() -> None:
     assert torch.equal(restored, kv)
 
 
+@pytest.mark.parametrize(
+    ("fused", "leading_singleton"),
+    [(False, False), (True, False), (True, True)],
+    ids=["split", "fused", "fused-singleton"],
+)
+@pytest.mark.parametrize("fill", ["zero", "mean"])
+def test_protected_prefix_layers_are_lossless_and_tail_is_pruned(
+    fused: bool, leading_singleton: bool, fill: str
+) -> None:
+    """Leading layers come back bit-exact; the rest follow the keep ratio.
+
+    The serialized size grows by exactly the dense prefix K/V, rounded to
+    whole 4 KiB blocks.
+    """
+    num_layers, num_tokens, num_heads, window, keep_ratio = 4, 256, 4, 32, 0.25
+    prefix = 2
+    kv = _random_kv(num_layers, num_tokens, num_heads, torch.bfloat16, fused)
+    if leading_singleton:
+        kv = kv.unsqueeze(0)
+    layout = MemoryLayoutDesc(shapes=[kv.shape], dtypes=[kv.dtype])
+    unprotected = HeuristicKVZapSerializer(keep_ratio, window, _HEAD_DIM, fill=fill)
+    protected = HeuristicKVZapSerializer(
+        keep_ratio, window, _HEAD_DIM, fill=fill, protected_prefix_layers=prefix
+    )
+
+    estimate, written, restored = _round_trip(protected, kv)
+
+    assert written == estimate
+    assert estimate % 4096 == 0
+    orig5 = _as_split(kv, num_heads)
+    rest5 = _as_split(restored, num_heads)
+    assert torch.equal(rest5[:, :prefix], orig5[:, :prefix])
+    num_kept = int(num_tokens * keep_ratio)
+    tail_orig = orig5[:, prefix:]
+    tail_rest = rest5[:, prefix:]
+    if fill == "mean":
+        _check_mean_fill(tail_orig, tail_rest, num_heads, num_kept)
+    else:
+        kept = tail_rest.ne(0).any(dim=-1)
+        assert torch.all(kept[0].sum(dim=1) == num_kept)
+        assert torch.equal(tail_rest[kept], tail_orig[kept])
+        assert torch.count_nonzero(tail_rest[~kept]) == 0
+    # Fewer pruned layers carry indices, kept vectors and means; the prefix
+    # adds its dense K/V.
+    elem = kv.element_size()
+    dense_bytes = 2 * prefix * num_heads * num_tokens * _HEAD_DIM * elem
+    pruned_bytes_per_layer = (
+        unprotected.geometry(layout).payload_bytes
+        + unprotected.geometry(layout).means_bytes
+    ) // num_layers
+    geo = protected.geometry(layout)
+    assert geo.payload_bytes + geo.means_bytes == pruned_bytes_per_layer * (
+        num_layers - prefix
+    )
+    assert geo.payload_end - geo.dense_offset == dense_bytes
+    assert written < kv.numel() * elem
+
+
+def test_protected_prefix_beyond_layer_count_stores_chunk_losslessly() -> None:
+    """A prefix covering every layer is capped and round-trips exactly."""
+    kv = _random_kv(3, 128, 2, torch.bfloat16, fused=True)
+    serializer = HeuristicKVZapSerializer(
+        0.25, 8, _HEAD_DIM, fill="mean", protected_prefix_layers=10
+    )
+
+    _, _, restored = _round_trip(serializer, kv)
+
+    assert torch.equal(restored, kv)
+
+
 @pytest.mark.parametrize("fused", [False, True], ids=["split", "fused"])
 def test_keeps_lowest_key_norm_history_tokens(fused: bool) -> None:
     """Outside the window, the tokens with the smallest key norm are kept.
@@ -293,6 +363,7 @@ def test_rejects_unsupported_layout(shape: torch.Size) -> None:
         {"keep_ratio": 1.5},
         {"head_dim": 0},
         {"fill": "median"},
+        {"protected_prefix_layers": -1},
     ],
 )
 def test_factory_rejects_invalid_config(kwargs: dict[str, object]) -> None:

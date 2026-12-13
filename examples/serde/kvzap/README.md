@@ -46,7 +46,8 @@ serde can run on any L2 adapter (`fs` on a local or network mount, `s3`,
 
 | Key | Default | Meaning |
 |---|---|---|
-| `keep_ratio` | `0.5` | Fraction of each chunk's tokens kept per (layer, KV head). |
+| `keep_ratio` | `0.5` | Fraction of each chunk's tokens kept per unprotected (layer, KV head). |
+| `protected_prefix_layers` | `0` | Leading layers in each single-group KV object stored losslessly (capped at the object's layer count). Set `PROTECTED_PREFIX_LAYERS=8` in the live launcher to protect its first eight layers. |
 | `window_size` | `32` | Most recent tokens of each chunk that are always kept (clamped to the budget). |
 | `head_dim` | `128` | Model head dimension (Qwen2.5-32B: 128). |
 | `fill` | `zero` | Pruned-slot fill on load: `zero`, or `mean` (mean K/V of the pruned tokens per (layer, KV head), ~0.4% more bytes at keep 0.5). |
