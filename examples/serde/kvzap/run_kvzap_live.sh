@@ -44,6 +44,9 @@ L2_ROOT="${L2_ROOT:-/mnt/drives/nvme1n1/bm_offload_data}"
 # rather than from RAM. Set to false for filesystems that refuse O_DIRECT.
 USE_ODIRECT="${USE_ODIRECT:-true}"
 SERDE="${SERDE:-kvzap_heuristic}"
+SLLM_MODE="${SLLM_MODE:-chunk}"      # streaming_llm only: chunk | global
+SLLM_SINK="${SLLM_SINK:-4}"
+SLLM_WINDOW="${SLLM_WINDOW:-512}"
 KEEP_RATIO="${KEEP_RATIO:-0.5}"
 PROTECTED_PREFIX_LAYERS="${PROTECTED_PREFIX_LAYERS:-0}"
 WINDOW_SIZE="${WINDOW_SIZE:-32}"
@@ -66,7 +69,7 @@ else
     MAX_TOKENS="${MAX_TOKENS:-32}"
 fi
 
-RUN_ID="$(date +%Y%m%d_%H%M%S)_${SERDE}_k${KEEP_RATIO}_${FILL}_p${PROTECTED_PREFIX_LAYERS}"
+RUN_ID="$(date +%Y%m%d_%H%M%S)_${SERDE}_k${KEEP_RATIO}_${FILL}_p${PROTECTED_PREFIX_LAYERS}$([ "$SERDE" = streaming_llm ] && echo _${SLLM_MODE})"
 OUT_DIR="${OUT_DIR:-${HOME}/kvzap_runs/${RUN_ID}}"
 L2_PATH="${L2_PATH:-${L2_ROOT}/${RUN_ID}}"
 SEED="${SEED:-0}"
@@ -119,6 +122,16 @@ preflight || exit 1
 
 if [ "$SERDE" = "none" ]; then
     L2_ADAPTER_JSON="{\"type\": \"fs\", \"base_path\": \"${L2_PATH}\", \"use_odirect\": ${USE_ODIRECT}}"
+elif [ "$SERDE" = "streaming_llm" ]; then
+    L2_ADAPTER_JSON=$(cat <<EOF
+{
+  "type": "fs", "base_path": "${L2_PATH}", "use_odirect": ${USE_ODIRECT},
+  "serde": { "type": "streaming_llm", "mode": "${SLLM_MODE}",
+             "keep_ratio": ${KEEP_RATIO}, "n_sink": ${SLLM_SINK}, "window": ${SLLM_WINDOW},
+             "head_dim": ${HEAD_DIM}, "fill": "${FILL}", "max_workers": ${SERDE_WORKERS} }
+}
+EOF
+)
 else
     L2_ADAPTER_JSON=$(cat <<EOF
 {

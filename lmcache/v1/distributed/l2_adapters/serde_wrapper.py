@@ -189,6 +189,13 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
             self._next_task_id += 1
 
         temp_keys, temp_objs = self._alloc_temp_buffers(keys, objects)
+        # Chunk position within this request for position-aware serdes
+        # (streaming_llm global mode). Keys arrive in chunk order from the MP
+        # server; extra_attributes is request-scoped and excluded from
+        # hashing, so the object key on disk is unchanged.
+        for i, k in enumerate(keys):
+            k.extra_attributes.setdefault("chunk_index", i)
+            k.extra_attributes.setdefault("num_chunks", len(keys))
         if temp_objs is None:
             logger.warning(
                 "Serde wrapper: temp alloc failed for store task %d",
