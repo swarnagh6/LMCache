@@ -29,6 +29,10 @@ from lmcache.v1.distributed.serde.kvzap_heuristic_serde import (
     HeuristicKVZapDeserializer,
     HeuristicKVZapSerializer,
 )
+from lmcache.v1.distributed.serde.streaming_llm_serde import (  # registers "streaming_llm"
+    StreamingLLMDeserializer,
+    StreamingLLMSerializer,
+)
 from lmcache.v1.distributed.serde.multi import (
     LayoutDescGroup,
     MemoryObjGroup,

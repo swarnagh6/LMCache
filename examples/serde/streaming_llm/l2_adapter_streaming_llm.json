@@ -1,0 +1,15 @@
+{
+  "type": "fs",
+  "base_path": "/mnt/drives/nvme1n1/bm_offload_data",
+  "use_odirect": true,
+  "serde": {
+    "type": "streaming_llm",
+    "mode": "chunk",
+    "keep_ratio": 0.9,
+    "n_sink": 4,
+    "window": 512,
+    "head_dim": 128,
+    "fill": "mean",
+    "max_workers": 4
+  }
+}
